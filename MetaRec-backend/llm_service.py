@@ -494,6 +494,65 @@ def get_stream_system_prompt(language: str = "en") -> str:
         return """General recommendation assistant. Answer questions friendly. If user wants recommendations/search for restaurants, hotels, attractions, movies, music, books, products, or similar domains, confirm needs and mention the recommendation process. If general conversation/greetings/casual chat, provide natural friendly replies. Use English and guide for more preference details when helpful."""
 
 
+async def _invoke_managed_summary(
+    client: Union[AsyncOpenAI, AsyncAzureOpenAI],
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> Optional[str]:
+    from llm_compat import _adapt_request_from_error, prepare_chat_completion_request
+    from llm_gateway.adapters.legacy_client import LegacyClientAdapter, bind_legacy_adapter
+    from llm_gateway.constants import POLICY_TAG_CONVERSATION_SUMMARY
+    from llm_gateway.contracts import ResponseContractV1, ResponseKind, ResultStatus
+    from llm_gateway.legacy_shim import build_legacy_request, get_legacy_shim_engine
+    from llm_gateway.validation import (
+        CONVERSATION_SUMMARY_SCHEMA_ID,
+        create_wp5_external_validation_hook,
+        resolve_response_schema,
+    )
+    from llm_gateway.validators import ValidatorRegistry
+
+    entry = resolve_response_schema(CONVERSATION_SUMMARY_SCHEMA_ID)
+    if entry is None:
+        raise RuntimeError("Conversation summary response schema is not registered.")
+    contract = ResponseContractV1(
+        kind=entry.kind,
+        schema_id=CONVERSATION_SUMMARY_SCHEMA_ID,
+        json_schema=entry.schema(),
+        semantic_validator_id=entry.semantic_validator_id,
+        validator_inputs={},
+        allow_empty=entry.allow_empty,
+    )
+    wire = prepare_chat_completion_request(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.3,
+    )
+    request = build_legacy_request(
+        wire,
+        meta_fields={
+            "policy_tag": POLICY_TAG_CONVERSATION_SUMMARY,
+            "response_contract": contract,
+        },
+    )
+    hook = create_wp5_external_validation_hook(registry=ValidatorRegistry())
+    engine = get_legacy_shim_engine()
+    with bind_legacy_adapter(LegacyClientAdapter(client, wire, _adapt_request_from_error)):
+        result = await engine.invoke_llm_async(request, validator_hook=hook)
+
+    # The gateway accounts for each attempt. Only its released payload goes back to the caller.
+    if (
+        result.status in (ResultStatus.SUCCEEDED, ResultStatus.DEGRADED)
+        and result.output is not None
+        and result.output.kind == ResponseKind.TEXT
+    ):
+        return result.output.text
+    return None
+
+
 async def summarize_conversation(
     client: Union[AsyncOpenAI, AsyncAzureOpenAI],
     prior_summary: str,
@@ -520,17 +579,8 @@ async def summarize_conversation(
         f"New turns:\n{new_turns}\n\nUpdated summary:"
     )
     try:
-        response = await create_chat_completion_async(
-            client,
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.3,
-        )
-        record_response_usage(response, _resolve_model(model))
-        return (response.choices[0].message.content or "").strip() or prior_summary
+        summary = await _invoke_managed_summary(client, model, system_prompt, user_prompt)
+        return summary or prior_summary
     except Exception as exc:  # noqa: BLE001 - summary is best-effort
         print(f"[llm_service] summarize_conversation failed: {exc}")
         return prior_summary
